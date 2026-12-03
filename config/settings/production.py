@@ -31,3 +31,8 @@ for _name in ('S3_BUCKET', 'S3_ACCESS_KEY_ID', 'S3_SECRET_ACCESS_KEY'):
         raise ImproperlyConfigured(f'{_name} is not set: this service cannot store ID documents.')
 if ADMIN_URL.strip('/') == 'admin':  # noqa: F405
     raise ImproperlyConfigured('ADMIN_URL is the default "admin/". Set a private path.')
+
+SPECTACULAR_SETTINGS = {
+    **SPECTACULAR_SETTINGS,  # noqa: F405
+    'SERVE_PERMISSIONS': ['rest_framework.permissions.IsAdminUser'],
+}

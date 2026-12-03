@@ -18,9 +18,13 @@ portfolio) belongs in the platform, not here.
 """
 
 import hashlib
+import ipaddress
 import secrets
 import uuid
+from urllib.parse import urlparse
 
+from django.conf import settings
+from django.core.exceptions import ValidationError
 from django.db import models
 from django.db.models import Q
 
@@ -42,6 +46,23 @@ class Platform(models.Model):
 
     def __str__(self):
         return self.name
+
+    def clean(self):
+        super().clean()
+        if not self.webhook_url:
+            return
+        parsed = urlparse(self.webhook_url)
+        if not settings.DEBUG and parsed.scheme != 'https':
+            raise ValidationError({'webhook_url': 'Webhook URL must use HTTPS outside local debug.'})
+        host = (parsed.hostname or '').lower()
+        if host in ('localhost', 'localhost.localdomain'):
+            raise ValidationError({'webhook_url': 'Webhook host cannot be localhost.'})
+        try:
+            addr = ipaddress.ip_address(host)
+        except ValueError:
+            return
+        if not addr.is_global:
+            raise ValidationError({'webhook_url': 'Webhook host cannot be a private or loopback IP.'})
 
 
 class ApiKey(models.Model):

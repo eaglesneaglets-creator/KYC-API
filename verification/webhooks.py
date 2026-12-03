@@ -19,11 +19,14 @@ that needs more asks the API, with its key.
 
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import secrets
+import socket
 import time
 from datetime import timedelta
+from urllib.parse import urlparse
 
 import requests
 from django.conf import settings
@@ -84,10 +87,43 @@ def _dispatch(delivery_id) -> None:
         deliver(delivery_id)
 
 
+def _validate_webhook_target(url: str) -> str | None:
+    """Return an error reason if *url* targets a disallowed scheme or non-global IP."""
+    parsed = urlparse(url)
+    if parsed.scheme not in ('https', 'http'):
+        return 'invalid webhook scheme'
+    if not settings.DEBUG and parsed.scheme != 'https':
+        return 'webhook must use https'
+    host = parsed.hostname
+    if not host:
+        return 'missing webhook host'
+    if host.lower() in ('localhost', 'localhost.localdomain'):
+        return 'disallowed webhook host'
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        try:
+            infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == 'https' else 80),
+                                       type=socket.SOCK_STREAM)
+        except socket.gaierror:
+            return None  # Let requests.post surface DNS errors (and keep test mocks working).
+        addrs = []
+        for info in infos:
+            try:
+                addrs.append(ipaddress.ip_address(info[4][0].split('%', 1)[0]))
+            except ValueError:
+                continue
+    else:
+        addrs = [addr]
+    for ip in addrs:
+        if not ip.is_global:
+            return 'disallowed non-global webhook IP'
+    return None
+
+
 def deliver(delivery_id) -> bool:
-    # The row is locked while it is sent, so the worker that picked it up
-    # after commit and the retry timer cannot both send it. A locked row is
-    # skipped: someone else has it.
+    # Claim the row in a short transaction so we never hold a DB connection or
+    # row lock across an external HTTP request (up to 10s).
     with transaction.atomic():
         d = (WebhookDelivery.objects.select_for_update(skip_locked=True, of=('self',))
              .select_related('platform').filter(pk=delivery_id).first())
@@ -95,45 +131,61 @@ def deliver(delivery_id) -> bool:
             return False
         if d.delivered_at or d.next_attempt_at is None:
             return bool(d.delivered_at)
-        return _send(d)
+        if not d.platform.webhook_secret_encrypted:
+            # Never send a message signed with an empty secret: anyone could forge one.
+            d.last_error, d.next_attempt_at = 'platform has no webhook secret', None
+            d.save(update_fields=['last_error', 'next_attempt_at'])
+            return False
+        now = timezone.now()
+        # Push next_attempt_at ahead while in flight so retry_due() won't double-pick.
+        d.next_attempt_at = now + timedelta(seconds=60)
+        d.save(update_fields=['next_attempt_at'])
+        webhook_url = d.platform.webhook_url
+        platform_slug = d.platform.slug
+        secret_encrypted = d.platform.webhook_secret_encrypted
+        payload = d.payload
+
+    error = _send_http(delivery_id, webhook_url, secret_encrypted, payload)
+
+    with transaction.atomic():
+        d = WebhookDelivery.objects.select_for_update().get(pk=delivery_id)
+        if d.delivered_at:
+            return True
+        now = timezone.now()
+        d.attempts += 1
+        if not error:
+            d.delivered_at, d.next_attempt_at, d.last_error = now, None, ''
+        else:
+            d.last_error = error[:300]
+            d.next_attempt_at = (now + timedelta(seconds=BACKOFF[d.attempts - 1])
+                                 if d.attempts < MAX_ATTEMPTS else None)
+            logger.warning('Webhook %s to %s failed (attempt %d): %s',
+                           d.id, platform_slug, d.attempts, error)
+        d.save(update_fields=['attempts', 'delivered_at', 'next_attempt_at', 'last_error'])
+    return not error
 
 
-def _send(d: WebhookDelivery) -> bool:
-    if not d.platform.webhook_secret_encrypted:
-        # Never send a message signed with an empty secret: anyone could forge one.
-        d.last_error, d.next_attempt_at = 'platform has no webhook secret', None
-        d.save(update_fields=['last_error', 'next_attempt_at'])
-        return False
-    body = json.dumps(d.payload, separators=(',', ':'), sort_keys=True).encode()
+def _send_http(delivery_id, webhook_url: str, secret_encrypted: str, payload: dict) -> str:
+    blocked = _validate_webhook_target(webhook_url)
+    if blocked:
+        return blocked
+    body = json.dumps(payload, separators=(',', ':'), sort_keys=True).encode()
     ts = int(time.time())
-    secret = crypto.decrypt(d.platform.webhook_secret_encrypted)
+    secret = crypto.decrypt(secret_encrypted)
     headers = {
         'Content-Type': 'application/json',
         'User-Agent': 'kyc-service-webhooks/1',
-        'KYC-Event-Id': str(d.id),
+        'KYC-Event-Id': str(delivery_id),
         'KYC-Signature': f't={ts},v1={sign(secret, ts, body)}',
     }
-    error = ''
     try:
-        r = requests.post(d.platform.webhook_url, data=body, headers=headers, timeout=10,
+        r = requests.post(webhook_url, data=body, headers=headers, timeout=10,
                           allow_redirects=False)
         if not 200 <= r.status_code < 300:
-            error = f'HTTP {r.status_code}'
+            return f'HTTP {r.status_code}'
     except requests.RequestException as exc:
-        error = type(exc).__name__
-
-    now = timezone.now()
-    d.attempts += 1
-    if not error:
-        d.delivered_at, d.next_attempt_at, d.last_error = now, None, ''
-    else:
-        d.last_error = error[:300]
-        d.next_attempt_at = (now + timedelta(seconds=BACKOFF[d.attempts - 1])
-                             if d.attempts < MAX_ATTEMPTS else None)
-        logger.warning('Webhook %s to %s failed (attempt %d): %s',
-                       d.id, d.platform.slug, d.attempts, error)
-    d.save(update_fields=['attempts', 'delivered_at', 'next_attempt_at', 'last_error'])
-    return not error
+        return type(exc).__name__
+    return ''
 
 
 def retry_due(limit: int = 100) -> int:

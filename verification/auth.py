@@ -11,6 +11,7 @@ from django.utils import timezone
 from rest_framework.authentication import BaseAuthentication, get_authorization_header
 from rest_framework.exceptions import AuthenticationFailed
 from rest_framework.permissions import BasePermission
+from rest_framework.throttling import SimpleRateThrottle
 
 from .models import ApiKey, sha256_hex
 
@@ -77,3 +78,18 @@ class IsReviewer(BasePermission):
 
     def has_permission(self, request, view):
         return is_staff_reviewer(request) or (is_platform(request) and request.user.can_review)
+
+
+class PlatformOrUserRateThrottle(SimpleRateThrottle):
+    """Rate-limit authenticated platform API keys and staff users."""
+
+    scope = 'api'
+
+    def get_cache_key(self, request, view):
+        if is_platform(request):
+            ident = f'platform:{request.user.platform.pk}'
+        elif request.user and request.user.is_authenticated:
+            ident = f'user:{request.user.pk}'
+        else:
+            return None
+        return self.cache_format % {'scope': self.scope, 'ident': ident}

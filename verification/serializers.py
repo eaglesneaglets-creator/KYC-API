@@ -1,6 +1,7 @@
 from rest_framework import serializers
 
 from . import crypto, levels, storage
+from .auth import is_platform
 from .models import Document, DocumentKind, Event, IdType, Verification
 from .states import DECISIONS
 
@@ -83,7 +84,10 @@ class ReviewDocumentSerializer(DocumentSerializer):
     class Meta(DocumentSerializer.Meta):
         fields = [*DocumentSerializer.Meta.fields, 'sha256', 'url']
 
-    def get_url(self, d) -> str:
+    def get_url(self, d) -> str | None:
+        request = self.context.get('request')
+        if request is not None and is_platform(request):
+            return None
         return storage.url_for(d.storage_key)
 
 

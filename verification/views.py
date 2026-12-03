@@ -41,6 +41,19 @@ def _actor(request, reviewer: str = '') -> str:
     return f'staff:{request.user.get_username()}'
 
 
+def _require_reviewer(request, raw_reviewer) -> str:
+    if raw_reviewer is None:
+        raw_reviewer = ''
+    if not isinstance(raw_reviewer, str):
+        raise ValidationError({'reviewer': 'Reviewer must be a string.'})
+    reviewer = raw_reviewer.strip()
+    if len(reviewer) > 140:
+        raise ValidationError({'reviewer': 'Reviewer must be 140 characters or fewer.'})
+    if is_platform(request) and not reviewer:
+        raise ValidationError({'reviewer': 'Say who is reviewing (e.g. their email), for the audit trail.'})
+    return reviewer
+
+
 def _scoped(request):
     if is_platform(request):
         return BASE.filter(subject__platform=request.user.platform)
@@ -148,8 +161,9 @@ class ReviewDetailView(APIView):
                    summary='The full record: ID number, scan links, history. Each view is logged.')
     def get(self, request, pk):
         v = get_object_or_404(_scoped(request).prefetch_related('events'), pk=pk)
-        services.record_view(v, _actor(request, request.query_params.get('reviewer', '')))
-        return Response(ReviewDetailSerializer(v).data)
+        reviewer = _require_reviewer(request, request.query_params.get('reviewer', ''))
+        services.record_view(v, _actor(request, reviewer))
+        return Response(ReviewDetailSerializer(v, context={'request': request}).data)
 
 
 class ReviewDocumentView(APIView):
@@ -169,13 +183,16 @@ class ReviewDocumentView(APIView):
         doc = v.documents.filter(kind=kind).first()
         if doc is None or not doc.storage_key:
             raise NotFound('No such document, or it has been deleted under the retention policy.')
+        reviewer = _require_reviewer(request, request.query_params.get('reviewer', ''))
         body = storage.read(doc.storage_key)
         if body is None:
             raise NotFound('The document could not be fetched.')
-        services.record_view(v, _actor(request, request.query_params.get('reviewer', '')), note=kind)
+        services.record_view(v, _actor(request, reviewer), note=kind)
         resp = HttpResponse(body, content_type=doc.content_type)
         resp['Cache-Control'] = 'no-store, private'
-        resp['Content-Disposition'] = f'inline; filename="{kind}"'
+        disposition = 'attachment' if doc.content_type == 'application/pdf' else 'inline'
+        resp['Content-Disposition'] = f'{disposition}; filename="{kind}"'
+        resp['Content-Security-Policy'] = "sandbox; default-src 'none'"
         resp['X-Content-Type-Options'] = 'nosniff'
         return resp
 
@@ -186,7 +203,8 @@ class StartReviewView(APIView):
     @extend_schema(request=None, responses=ReviewListSerializer, summary='Claim a submitted verification')
     def post(self, request, pk):
         v = get_object_or_404(_scoped(request), pk=pk)
-        v = services.start_review(v, _actor(request, request.data.get('reviewer', '')))
+        reviewer = _require_reviewer(request, request.data.get('reviewer', ''))
+        v = services.start_review(v, _actor(request, reviewer))
         return Response(ReviewListSerializer(v).data)
 
 
@@ -199,9 +217,7 @@ class DecisionView(APIView):
         v = get_object_or_404(_scoped(request), pk=pk)
         s = DecisionSerializer(data=request.data)
         s.is_valid(raise_exception=True)
-        reviewer = s.validated_data.get('reviewer', '').strip()
-        if is_platform(request) and not reviewer:
-            raise ValidationError({'reviewer': 'Say who decided (e.g. their email), for the audit trail.'})
+        reviewer = _require_reviewer(request, s.validated_data.get('reviewer', ''))
         v = services.decide(v, s.validated_data['decision'], _actor(request, reviewer),
                             s.validated_data.get('reason', ''))
         return Response(ReviewListSerializer(v).data)
